@@ -1,0 +1,38 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+*.egg
+.eggs/
+
+# Training outputs
+runs/
+*.pth
+*.ckpt
+
+# Data (large files)
+data/
+upstream/
+
+# Logs
+*.log
+*.tfevents.*
+
+# Environment
+env_mac.txt
+.env
+*.env
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo

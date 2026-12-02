@@ -1,0 +1,15 @@
+--- a/test.py
++++ b/test.py
+@@ -1,4 +1,12 @@
+ import torch
++import os
++
++# MPS support: allow fallback for ops not yet implemented in MPS
++os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
++
++def _get_device(requested):
++    if requested == "cuda" and not torch.cuda.is_available():
++        if torch.backends.mps.is_available():
++            return "mps"
++        return "cpu"
++    return requested

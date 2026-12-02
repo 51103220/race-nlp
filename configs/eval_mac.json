@@ -1,0 +1,9 @@
+{
+  "test_data_path": "/Users/I758899/Downloads/AdvancedNLP/implementation/data/drive/hart_split/test_graph.jsonl",
+  "device": "mps",
+  "batch_size": 16,
+  "num_workers": 0,
+  "graph": {
+    "backbone_model_path": "FacebookAI/roberta-base"
+  }
+}
