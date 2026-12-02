@@ -1,20 +1,4 @@
 #!/usr/bin/env python3
-"""
-Step 5: Evaluate the released RACE checkpoint on the test set (E2).
-
-This script wraps the official test.py with:
-  - Correct HuggingFace backbone identifier (FacebookAI/roberta-base)
-  - MPS device support for Apple Silicon
-  - Output saved to runs/C1_official_eval/
-
-Run from implementation/ directory:
-    python eval_checkpoint.py
-
-Expected result:
-    AUROC:         98.79
-    Avg TPR@1%FPR: 83.42   (paper reports 83.06+/-0.57 -- this falls within range)
-    Label agreement with authors' predictions: 100%
-"""
 import os
 import sys
 import json

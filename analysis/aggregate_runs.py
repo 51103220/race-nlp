@@ -1,17 +1,4 @@
 #!/usr/bin/env python3
-"""
-E4/E5: Aggregate re-training results from GPU runs.
-
-Usage:
-    python analysis/aggregate_runs.py runs/gpu/results
-
-For each model type (RACE, RoBERTa-last, RoBERTa-full):
-  - Loads test_metrics.json from each seed run
-  - Computes mean ± std over seeds for AUROC and TPR@1%FPR
-  - Prints side-by-side comparison with paper values
-  - Performs paired bootstrap significance test (RACE vs each baseline)
-  - Checks AUROC discrepancy (train-time double-softmax vs. test.py)
-"""
 import json
 import pathlib
 import sys
@@ -77,7 +64,6 @@ def print_model_summary(name, runs):
     return {"aurocs": aurocs, "avgs": avgs, "per_class": per_class}
 
 def bootstrap_paired(race_preds, base_preds, n=1000, seed=42):
-    """Paired bootstrap test: is RACE avg TPR significantly better than baseline?"""
     rng = np.random.default_rng(seed)
     diffs = np.array(race_preds) - np.array(base_preds)
     observed = np.mean(diffs)
@@ -108,7 +94,6 @@ def main():
     last_stats   = print_model_summary("RoBERTa (last)",  roberta_last)
     full_stats   = print_model_summary("RoBERTa (full)",  roberta_full)
 
-    # AUROC double-softmax check
     print("\n--- AUROC discrepancy check (double-softmax hypothesis) ---")
     for d_name, runs in [("RACE", race_runs), ("RoBERTa-last", roberta_last)]:
         for run_name, m in runs:
@@ -120,7 +105,6 @@ def main():
                       f"train-time AUROC={train_time:.2f} "
                       f"(diff={(train_time-test_auroc):+.2f})")
 
-    # Paired significance test
     if race_stats and last_stats and len(race_stats["avgs"]) == len(last_stats["avgs"]):
         print("\n--- Paired bootstrap significance: RACE vs RoBERTa-last ---")
         obs, lo, hi = bootstrap_paired(race_stats["avgs"], last_stats["avgs"])

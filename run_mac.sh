@@ -1,15 +1,8 @@
 #!/usr/bin/env bash
-# run_mac.sh — run all experiments locally on Apple Silicon (MPS backend).
-#
-# Differences from remote/run_all.sh:
-#   - Uses MPS device (PYTORCH_ENABLE_MPS_FALLBACK=1)
-#   - Runs compat_run.py from the local implementation directory
-#   - Paths relative to implementation/
-#
 # Usage:
-#   cd implementation/
-#   bash run_mac.sh smoke_race_1ep          # pipeline check (~10 min on M3 Pro)
-#   bash run_mac.sh train_race_s3407        # single seed (~8-15 h on M3 Pro)
+#   bash run_mac.sh smoke_race_1ep
+#   bash run_mac.sh train_race_s3407
+#   bash run_mac.sh train_race_s3407 train_race_s42 train_race_s2025
 
 set -e
 
@@ -45,12 +38,6 @@ for NAME in "$@"; do
 
     cd "$UPSTREAM"
 
-    # Apply MPS patch if not yet applied
-    if ! grep -q "MPS support" test.py 2>/dev/null; then
-        git apply "$HERE/patches/P3_test_mps_device.patch" 2>/dev/null || true
-    fi
-
-    # --resume auto: picks up last_checkpoint.pth if it exists, starts fresh otherwise
     python "$COMPAT" --config "$CFG" --resume auto \
         2>&1 | tee -a "$LOGS/${NAME}.train.log"
 

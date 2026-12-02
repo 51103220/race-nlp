@@ -1,19 +1,4 @@
 #!/usr/bin/env python3
-"""
-E3: Reproduce the RST rhetorical-relation statistics (paper Section 2.2 / Fig. 2).
-
-For each document in the full 16,000-document dataset:
-  - Count the occurrences of each of the 18 RST relation labels at internal nodes.
-  - Compute the relative frequency per document (counts / total_relations).
-
-Then for each class k and relation j, compute the Z-score:
-  Z_{k,j} = (mean_k(x_j) - global_mean(x_j)) / global_std(x_j)
-
-Outputs:
-  runs/C_rst_stats/zscores.csv   — Z-scores (matches paper's Fig. 2)
-  runs/C_rst_stats/table1.csv    — pairwise cosine similarities (matches paper's Table 1)
-  report_latex/graphics/rst_zscore.pdf  — bar chart (optional)
-"""
 import json
 import pathlib
 import collections
@@ -47,17 +32,13 @@ def load_all():
     return records
 
 def extract_relation_counts(rst_tree):
-    """Count relation labels at internal (non-leaf) nodes of the RST tree."""
     counts = collections.Counter()
     if not rst_tree:
         return counts
-    # RST tree stored as list of nodes; internal nodes have a 'relation' field
     for node in rst_tree:
         rel = node.get("relation", node.get("rel", None))
         if rel and rel.lower() not in ("leaf", "edu", "span", ""):
-            # Normalize to coarse label (strip nuclearity suffix NS/SN/NN)
             rel_coarse = rel.split("-")[0].strip()
-            # Title-case for consistency
             rel_coarse = rel_coarse.title()
             counts[rel_coarse] += 1
     return counts
@@ -67,7 +48,6 @@ def main():
     records = load_all()
     print(f"  Loaded {len(records)} records.")
 
-    # Build per-document relative frequency vectors
     all_freqs = {cls: [] for cls in CLASSES}
     group_rel_counts = collections.defaultdict(lambda: collections.Counter())
 
@@ -78,11 +58,9 @@ def main():
         total = sum(counts.values()) or 1
         freq = {rel: counts.get(rel, 0) / total for rel in LABELS}
         all_freqs[label].append(freq)
-        # For pairwise similarity: accumulate by group_id
         gid = r.get("group_id", r.get("id", ""))
         group_rel_counts[(gid, label)].update(counts)
 
-    # Z-scores
     print("Computing Z-scores...")
     all_docs = [freq for freqs in all_freqs.values() for freq in freqs]
     global_mean = {rel: np.mean([d[rel] for d in all_docs]) for rel in LABELS}
@@ -99,14 +77,12 @@ def main():
     df_z.to_csv(OUT / "zscores.csv")
     print(f"  Wrote {OUT / 'zscores.csv'}")
 
-    # Print top signals
     print("\nTop rhetorical signals (Z-scores):")
     print(f"  {'Relation':<25} {'Human':>8} {'Polished':>10} {'Generated':>11} {'Humanized':>10}")
     for rel in sorted(LABELS, key=lambda r: abs(df_z["human_written"][r]), reverse=True)[:8]:
         vals = [df_z[c][rel] for c in CLASSES]
         print(f"  {rel:<25} " + "  ".join(f"{v:+.3f}".rjust(9) for v in vals))
 
-    # Pairwise cosine similarity (paper's Table 1)
     print("\nComputing pairwise cosine similarities...")
 
     def to_vec(counts_dict):
@@ -114,7 +90,6 @@ def main():
         norm = np.linalg.norm(v)
         return v / norm if norm > 0 else v
 
-    # Group source texts by group_id; compare HW source to its variants
     source_vecs = {}
     variant_vecs = collections.defaultdict(dict)
     for (gid, label), counts in group_rel_counts.items():
@@ -130,7 +105,6 @@ def main():
             sim = float(np.dot(src_vec, tgt_vec))
             pair_sims[("human_written", label)].append(sim)
 
-    # Also LLM-Generated vs variants
     llm_vecs = {gid: v for (gid, lbl), v in
                 [(k, group_rel_counts[k]) for k in group_rel_counts]
                 if lbl == "ai_generated"
@@ -148,7 +122,6 @@ def main():
     df_t.to_csv(OUT / "table1.csv", index=False)
     print(f"\n  Wrote {OUT / 'table1.csv'}")
 
-    # Optional: plot bar chart
     try:
         import matplotlib.pyplot as plt
         fig, ax = plt.subplots(figsize=(14, 5))
