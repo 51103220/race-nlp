@@ -1,127 +1,82 @@
-#!/usr/bin/env python3
+"""C1: so sánh kết quả đánh giá checkpoint chính thức trên M4 với paper và với log của tác giả.
+
+Dùng:  python analysis/compare_c1.py
+"""
 import json
-import pathlib
+from pathlib import Path
+
 import numpy as np
-from sklearn.metrics import roc_auc_score
-import argparse
+from sklearn.metrics import roc_auc_score, roc_curve
 
-ROOT = pathlib.Path(__file__).parent.parent
-RUNS = ROOT / "runs"
-DATA = ROOT / "data/drive"
+ROOT = Path(__file__).resolve().parents[1]
+OURS = ROOT / "runs/C1_official_eval"
+AUTH = ROOT / "data/drive/ckpt_2025-12-23_20-44-14"
+TEST = ROOT / "data/drive/hart_split/test_graph.jsonl"
+CLASSES = ["Human", "Polished", "Generated", "Humanized"]
+LABEL2ID = {"human_written": 0, "human_ai_polished": 1, "ai_generated": 2, "ai_humanized": 3}
 
-CLASSES = ["human_written", "human_ai_polished", "ai_generated", "ai_humanized"]
-CLASS_NAMES = ["Human", "Polished", "Generated", "Humanized"]
+# Table 2 của paper (RACE, mean ± std trên 3 seed), đơn vị %.
+PAPER = {"auroc": (97.99, 0.13), "tpr": [(99.04, 0.40), (83.60, 1.61), (74.18, 0.95), (75.41, 1.03)],
+         "tpr_avg": (83.06, 0.57)}
 
-def load_json(path):
-    with open(path) as f:
-        return json.load(f)
 
-def tpr_at_fpr(y_true, scores, fpr_threshold=0.01):
-    from sklearn.metrics import roc_curve
-    fpr, tpr, _ = roc_curve(y_true, scores)
-    idx = np.searchsorted(fpr, fpr_threshold, side="right") - 1
-    idx = max(0, min(idx, len(tpr)-1))
-    return float(tpr[idx])
+def softmax(x):
+    e = np.exp(x - x.max(1, keepdims=True))
+    return e / e.sum(1, keepdims=True)
 
-def extract_label(p):
-    if "label" in p:
-        return p["label"]
-    item_id = p.get("id", "")
-    for cls in sorted(CLASSES, key=len, reverse=True):
-        if f"_{cls}_" in item_id or item_id.endswith(f"_{cls}"):
-            return cls
-    parts = item_id.split("_")
-    for cls in CLASSES:
-        cls_parts = cls.split("_")
-        for i in range(len(parts) - len(cls_parts) + 1):
-            if parts[i:i+len(cls_parts)] == cls_parts:
-                return cls
-    raise ValueError(f"Cannot extract label from id: {item_id!r}")
 
-def compute_metrics(predictions, double_softmax=False):
-    labels = [extract_label(p) for p in predictions]
-    aurocs, tprs = [], []
-    for i, cls in enumerate(CLASSES):
-        y_true = np.array([1 if l == cls else 0 for l in labels])
-        logits = np.array([p["logits"][i] for p in predictions])
-        if double_softmax:
-            from scipy.special import softmax as sp_softmax
-            probs = sp_softmax(logits.reshape(1, -1))[0]
-            scores = sp_softmax(probs.reshape(1, -1))[0]
-        else:
-            scores = logits
-        aurocs.append(roc_auc_score(y_true, scores) * 100)
-        tprs.append(tpr_at_fpr(y_true, scores) * 100)
-    return aurocs, tprs
+def tpr_at_fpr(y_bin, score, target=0.01):
+    fpr, tpr, _ = roc_curve(y_bin, score)
+    ok = np.where(fpr <= target)[0]
+    return tpr[ok[-1]] if len(ok) else 0.0
 
-def bootstrap_ci(predictions, n=1000, seed=42):
-    rng = np.random.default_rng(seed)
-    n_docs = len(predictions)
-    avgs = []
-    for _ in range(n):
-        idx = rng.integers(0, n_docs, size=n_docs)
-        sample = [predictions[i] for i in idx]
-        _, tprs = compute_metrics(sample)
-        avgs.append(np.mean(tprs))
-    lo, hi = np.percentile(avgs, [2.5, 97.5])
-    return lo, hi
+
+def metrics(probs, y):
+    auroc = roc_auc_score(y, probs, multi_class="ovr", average="macro")
+    tprs = [tpr_at_fpr((y == c).astype(int), probs[:, c]) for c in range(4)]
+    return auroc, tprs, float(np.mean(tprs))
+
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--our_preds", default=None,
-                        help="Path to our test_predictions.json")
-    parser.add_argument("--authors_preds", default=None,
-                        help="Path to authors' test_predictions.json")
-    parser.add_argument("--authors_metrics", default=None,
-                        help="Path to authors' test_metrics.json")
-    args = parser.parse_args()
+    labels = {}
+    for line in open(TEST):
+        d = json.loads(line)
+        labels[d["item_id"]] = LABEL2ID[d["label"]]
 
-    our_pred_path = args.our_preds or RUNS / "C1_official_eval/test_predictions.json"
-    ckpt_dirs = list((DATA).glob("ckpt_*"))
-    authors_pred_path = args.authors_preds or (ckpt_dirs[0] / "test_predictions.json" if ckpt_dirs else None)
-    authors_metrics_path = args.authors_metrics or (ckpt_dirs[0] / "test_metrics.json" if ckpt_dirs else None)
+    ours = json.load(open(OURS / "test_predictions.json"))
+    ids = [p["id"] for p in ours]
+    y = np.array([labels[i] for i in ids])
+    logits = np.array([p["logits"] for p in ours])
+    probs = softmax(logits)
 
-    if not pathlib.Path(our_pred_path).exists():
-        print(f"ERROR: Our predictions not found at {our_pred_path}")
-        print("Run Step 5 (evaluate released checkpoint) first.")
-        return
+    auroc, tprs, avg = metrics(probs, y)
+    # Mô phỏng lỗi "softmax 2 lần" của train.py để giải thích số trong log tác giả.
+    auroc2, tprs2, avg2 = metrics(softmax(probs), y)
 
-    our_preds = load_json(our_pred_path)
-    aurocs, tprs = compute_metrics(our_preds)
+    auth_m = json.load(open(AUTH / "test_metrics.json"))
+    auth_p = {p["id"]: p for p in json.load(open(AUTH / "test_predictions.json"))}
+    agree = np.mean([auth_p[i]["prediction"] == p["prediction"] for i, p in zip(ids, ours)]) if auth_p else float("nan")
 
-    print("=" * 65)
-    print(f"{'Source':<35} {'AUROC':>6}  {'Human':>6} {'Polish':>6} {'Genrtd':>6} {'Human':>6}  {'Avg':>6}")
-    print("-" * 65)
-    print(f"{'Ours (M4, test.py)':<35} {np.mean(aurocs):>6.2f}  "
-          + "  ".join(f"{t:>6.2f}" for t in tprs)
-          + f"  {np.mean(tprs):>6.2f}")
+    # Bootstrap CI 95% (1000 lần lấy mẫu lại tập test).
+    rng = np.random.default_rng(0)
+    boots = []
+    for _ in range(1000):
+        idx = rng.integers(0, len(y), len(y))
+        boots.append(metrics(probs[idx], y[idx])[2])
+    lo, hi = np.percentile(boots, [2.5, 97.5])
 
-    if authors_metrics_path and pathlib.Path(authors_metrics_path).exists():
-        am = load_json(authors_metrics_path)
-        auth_tprs = [am.get(f'tpr_at_1_fpr_class_{i}', 0)*100 for i in range(4)]
-        auth_auroc = am.get('auroc_macro', 0)*100
-        auth_avg   = am.get('tpr_at_1_fpr_macro', 0)*100
-        print(f"{'Authors released checkpoint':<35} {auth_auroc:>6.2f}  "
-              + "  ".join(f"{t:>6.2f}" for t in auth_tprs)
-              + f"  {auth_avg:>6.2f}")
+    print(f"n_test = {len(y)}   class counts = {np.bincount(y).tolist()}")
+    print(f"accuracy = {np.mean(probs.argmax(1) == y):.4f}   argmax agreement with authors' predictions = {agree:.4f}\n")
+    print(f"{'':34s} {'AUROC':>7s} " + " ".join(f"{c:>10s}" for c in CLASSES) + f" {'Avg':>7s}")
+    print(f"{'M4 (test.py, logits) [ours]':34s} {auroc*100:7.2f} " + " ".join(f"{t*100:10.2f}" for t in tprs) + f" {avg*100:7.2f}")
+    print(f"{'M4, simulated double-softmax':34s} {auroc2*100:7.2f} " + " ".join(f"{t*100:10.2f}" for t in tprs2) + f" {avg2*100:7.2f}")
+    a = [auth_m.get(f"tpr_at_1_fpr_class_{c}", float("nan")) for c in range(4)]
+    print(f"{'Authors test_metrics.json (train log)':34s} {auth_m.get('auroc_macro', float('nan'))*100:7.2f} "
+          + " ".join(f"{t*100:10.2f}" for t in a) + f" {auth_m.get('tpr_at_1_fpr_macro', float('nan'))*100:7.2f}")
+    print(f"{'Paper Table 2 (3-seed mean)':34s} {PAPER['auroc'][0]:7.2f} "
+          + " ".join(f"{m:10.2f}" for m, _ in PAPER["tpr"]) + f" {PAPER['tpr_avg'][0]:7.2f}")
+    print(f"\nAvg TPR@1%FPR bootstrap 95% CI (ours): [{lo*100:.2f}, {hi*100:.2f}]")
 
-    aurocs_ds, tprs_ds = compute_metrics(our_preds, double_softmax=True)
-    print(f"{'Ours, simulated double softmax':<35} {np.mean(aurocs_ds):>6.2f}  "
-          + "  ".join(f"{t:>6.2f}" for t in tprs_ds)
-          + f"  {np.mean(tprs_ds):>6.2f}")
-    print("=" * 65)
-
-    if authors_pred_path and pathlib.Path(authors_pred_path).exists():
-        auth_preds = load_json(authors_pred_path)
-        our_labels  = [p.get("prediction", p.get("predicted_label")) for p in our_preds]
-        auth_labels = [p.get("prediction", p.get("predicted_label")) for p in auth_preds]
-        matches = sum(a == b for a, b in zip(our_labels, auth_labels))
-        pct = matches / len(our_labels) * 100
-        print(f"\nLabel agreement: {matches}/{len(our_labels)} ({pct:.1f}%) match authors' predictions")
-
-    print("\nComputing bootstrap 95% CI for avg TPR@1%FPR (1000 resamples)...")
-    lo, hi = bootstrap_ci(our_preds)
-    print(f"  95% CI: [{lo:.2f}, {hi:.2f}]  (paper reports [{80.48:.2f}, {87.42:.2f}])")
 
 if __name__ == "__main__":
     main()

@@ -1,119 +1,103 @@
-#!/usr/bin/env python3
+"""E4/E5: tổng hợp kết quả các run train lại (RACE, RoBERTa) và so với paper.
+
+Đọc mọi run trong <results_dir>/<run_name>/<timestamp>/ (cấu trúc do train.py tạo ra):
+  - test_predictions.json : logits do test.py tính lại  -> metric "đúng" (từ logits)
+  - train_time_test_metrics.json : metric do train.py tính (bị softmax 2 lần), nếu có
+Nhóm các run theo tên config bỏ hậu tố seed (_s3407, _s42, ...), in mean ± std, rồi
+paired bootstrap so sánh RACE với từng baseline trên cùng tập test.
+
+Dùng:  python analysis/aggregate_runs.py runs
+"""
+import argparse
 import json
-import pathlib
+import re
 import sys
+from pathlib import Path
+
 import numpy as np
-import collections
 
-PAPER = {
-    "RACE": {
-        "auroc": 97.99, "auroc_std": 0.13,
-        "tpr": {"human_written": 99.04, "human_ai_polished": 83.60,
-                "ai_generated": 74.18, "ai_humanized": 75.41, "avg": 83.06},
-        "tpr_std": {"avg": 0.57},
-    },
-    "RoBERTa": {
-        "auroc": 92.22, "tpr": {"avg": 75.37},
-    },
-}
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from compare_c1 import LABEL2ID, metrics, softmax, tpr_at_fpr  # noqa: E402
 
-CLASSES = ["human_written", "human_ai_polished", "ai_generated", "ai_humanized"]
+ROOT = Path(__file__).resolve().parents[1]
+GROUP_NAMES = {"train_race": "RACE (E4)", "train_roberta_last": "RoBERTa, last layer (E5a)",
+               "train_roberta_full": "RoBERTa, full fine-tuning (E5b)"}
+PAPER = {"train_race": (97.99, 83.06), "train_roberta_full": (92.22, 75.37)}  # (AUROC, avg TPR@1%FPR)
 
-def load_metrics(path):
-    with open(path) as f:
-        return json.load(f)
 
-def tpr_avg(m):
-    tprs = [m.get(f"tpr_at_1fpr_{c}", m.get(f"TPR@1FPR_{c}", 0)) * 100
-            for c in CLASSES]
-    return np.mean(tprs), tprs
+def load_labels(test_file):
+    return {json.loads(l)["item_id"]: LABEL2ID[json.loads(l)["label"]] for l in open(test_file)}
 
-def auroc_val(m):
-    return m.get("auroc", m.get("AUROC", 0)) * 100
 
-def find_runs(results_dir, prefix):
-    results_dir = pathlib.Path(results_dir)
-    runs = []
-    for d in sorted(results_dir.iterdir()):
-        if d.name.startswith(prefix) and d.is_dir():
-            m = d / "test_metrics.json"
-            if m.exists():
-                runs.append((d.name, load_metrics(m)))
-    return runs
+def load_run(run_dir, labels):
+    preds = json.load(open(run_dir / "test_predictions.json"))
+    ids = [p["id"] for p in preds]
+    probs = softmax(np.array([p["logits"] for p in preds]))
+    y = np.array([labels[i] for i in ids])
+    auroc, tprs, avg = metrics(probs, y)
+    tt = run_dir / "train_time_test_metrics.json"
+    tt_auroc = json.load(open(tt)).get("auroc_macro") if tt.exists() else None
+    return dict(ids=ids, probs=probs, y=y, auroc=auroc, tprs=tprs, avg=avg, tt_auroc=tt_auroc)
 
-def print_model_summary(name, runs):
-    if not runs:
-        print(f"  {name}: no completed runs found")
-        return None
-    aurocs = [auroc_val(m) for _, m in runs]
-    avgs   = [tpr_avg(m)[0] for _, m in runs]
-    per_class = {c: [tpr_avg(m)[1][i] for _, m in runs] for i, c in enumerate(CLASSES)}
 
-    print(f"\n  {name} ({len(runs)} seed(s))")
-    print(f"    {'Metric':<20} {'Mean':>8} {'Std':>8} {'Paper':>8}")
-    paper = PAPER.get(name.split()[0], {})
-    print(f"    {'AUROC':<20} {np.mean(aurocs):>8.2f} {np.std(aurocs):>8.2f} "
-          f"{paper.get('auroc', '—'):>8}")
-    print(f"    {'Avg TPR@1%FPR':<20} {np.mean(avgs):>8.2f} {np.std(avgs):>8.2f} "
-          f"{paper.get('tpr', {}).get('avg', '—'):>8}")
-    for c in CLASSES:
-        vals = per_class[c]
-        p_val = paper.get("tpr", {}).get(c, "—")
-        print(f"    {'  '+c:<20} {np.mean(vals):>8.2f} {np.std(vals):>8.2f} {p_val!s:>8}")
-
-    return {"aurocs": aurocs, "avgs": avgs, "per_class": per_class}
-
-def bootstrap_paired(race_preds, base_preds, n=1000, seed=42):
+def paired_bootstrap(a, b, n=1000, seed=0):
+    """Khoảng tin cậy 95% của hiệu avg TPR@1%FPR (a - b) trên cùng các mẫu test."""
+    order = {i: k for k, i in enumerate(b["ids"])}
+    idx_b = np.array([order[i] for i in a["ids"]])
+    pb, y = b["probs"][idx_b], a["y"]
     rng = np.random.default_rng(seed)
-    diffs = np.array(race_preds) - np.array(base_preds)
-    observed = np.mean(diffs)
-    boot = []
+
+    def avg_tpr(probs, labels):
+        return np.mean([tpr_at_fpr((labels == c).astype(int), probs[:, c]) for c in range(4)])
+
+    diffs = []
     for _ in range(n):
-        idx = rng.integers(0, len(diffs), size=len(diffs))
-        boot.append(np.mean(diffs[idx]))
-    lo, hi = np.percentile(boot, [2.5, 97.5])
-    return observed, lo, hi
+        s = rng.integers(0, len(y), len(y))
+        if len(np.unique(y[s])) < 4:  # một lớp biến mất khỏi mẫu lặp: bỏ qua
+            continue
+        diffs.append(avg_tpr(a["probs"][s], y[s]) - avg_tpr(pb[s], y[s]))
+    return np.percentile(diffs, [2.5, 97.5]) * 100
+
+
+def fmt(xs):
+    xs = np.array(xs) * 100
+    return f"{xs.mean():.2f}±{xs.std(ddof=0):.2f}" if len(xs) > 1 else f"{xs[0]:.2f}"
+
 
 def main():
-    if len(sys.argv) < 2:
-        print("Usage: python aggregate_runs.py <results_dir>")
-        sys.exit(1)
-    results_dir = pathlib.Path(sys.argv[1])
-    if not results_dir.exists():
-        print(f"ERROR: results directory not found: {results_dir}")
-        sys.exit(1)
+    ap = argparse.ArgumentParser()
+    ap.add_argument("results_dir")
+    ap.add_argument("--test_file", default=str(ROOT / "data/drive/hart_split/test_graph.jsonl"))
+    args = ap.parse_args()
 
-    print(f"Aggregating results from {results_dir}")
-    print("=" * 60)
+    labels = load_labels(args.test_file)
+    groups = {}
+    for run_dir in sorted(Path(args.results_dir).glob("*/*/")):
+        if not (run_dir / "test_predictions.json").exists():
+            continue
+        key = re.sub(r"_s\d+$", "", run_dir.parent.name)
+        if key in GROUP_NAMES:
+            groups.setdefault(key, []).append(load_run(run_dir, labels))
 
-    race_runs      = find_runs(results_dir, "train_race_")
-    roberta_last   = find_runs(results_dir, "train_roberta_last_")
-    roberta_full   = find_runs(results_dir, "train_roberta_full_")
+    print(f"{'Model':34s} {'n':>2s} {'AUROC':>12s} {'AUROC(train.py)':>16s} "
+          f"{'Human':>12s} {'Polished':>12s} {'Generated':>12s} {'Humanized':>12s} {'Avg TPR':>12s}  paper")
+    for key, runs in groups.items():
+        tt = [r["tt_auroc"] for r in runs if r["tt_auroc"] is not None]
+        paper = PAPER.get(key)
+        print(f"{GROUP_NAMES[key]:34s} {len(runs):2d} {fmt([r['auroc'] for r in runs]):>12s} "
+              f"{(fmt(tt) if tt else '-'):>16s} "
+              + " ".join(f"{fmt([r['tprs'][c] for r in runs]):>12s}" for c in range(4))
+              + f" {fmt([r['avg'] for r in runs]):>12s}  "
+              + (f"{paper[0]:.2f} / {paper[1]:.2f}" if paper else "-"))
 
-    race_stats   = print_model_summary("RACE",            race_runs)
-    last_stats   = print_model_summary("RoBERTa (last)",  roberta_last)
-    full_stats   = print_model_summary("RoBERTa (full)",  roberta_full)
+    if "train_race" in groups:
+        race = groups["train_race"][0]
+        for key, runs in groups.items():
+            if key != "train_race":
+                lo, hi = paired_bootstrap(race, runs[0])
+                print(f"Paired bootstrap, avg TPR@1%FPR of RACE - {GROUP_NAMES[key]} "
+                      f"(first seed of each): 95% CI [{lo:+.2f}, {hi:+.2f}]")
 
-    print("\n--- AUROC discrepancy check (double-softmax hypothesis) ---")
-    for d_name, runs in [("RACE", race_runs), ("RoBERTa-last", roberta_last)]:
-        for run_name, m in runs:
-            train_time = m.get("train_time_auroc", None)
-            test_auroc = auroc_val(m)
-            if train_time is not None:
-                train_time *= 100
-                print(f"  {run_name}: test.py AUROC={test_auroc:.2f}, "
-                      f"train-time AUROC={train_time:.2f} "
-                      f"(diff={(train_time-test_auroc):+.2f})")
-
-    if race_stats and last_stats and len(race_stats["avgs"]) == len(last_stats["avgs"]):
-        print("\n--- Paired bootstrap significance: RACE vs RoBERTa-last ---")
-        obs, lo, hi = bootstrap_paired(race_stats["avgs"], last_stats["avgs"])
-        print(f"  Mean difference (RACE - RoBERTa): {obs:+.2f} TPR points")
-        print(f"  95% CI: [{lo:.2f}, {hi:.2f}]")
-        print(f"  {'Significant' if lo > 0 else 'NOT significant'} at p=0.05 "
-              f"(zero {'outside' if lo > 0 else 'inside'} CI)")
-
-    print("\nAggregation complete.")
 
 if __name__ == "__main__":
     main()

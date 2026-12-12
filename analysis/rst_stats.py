@@ -1,150 +1,139 @@
-#!/usr/bin/env python3
-import json
-import pathlib
+"""Thí nghiệm C: tái hiện phân tích động lực của paper (Section 2.2) từ cây RST đã công bố.
+
+- Fig. 2: z-score của tần suất tương đối từng quan hệ RST theo lớp,
+          Z_{k,j} = (mean_k(x_j) - mu_j) / sigma_j  (mu, sigma tính trên toàn bộ văn bản).
+- Table 1: cosine giữa vector tần suất quan hệ (số đếm) của văn bản tham chiếu và các biến thể
+           cùng group_id, trung bình trên mọi cặp (tham chiếu, biến thể) trong cùng nhóm.
+
+Dùng 16.000 văn bản (gộp train/val/test). Kết quả:
+  runs/C_rst_stats/{zscores.csv, table1.csv, rst_zscore.pdf}
+
+Dùng:  python analysis/rst_stats.py
+"""
 import collections
+import csv
+import json
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
-import pandas as pd
 
-ROOT = pathlib.Path(__file__).parent.parent
+ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data/drive/hart_split"
-OUT  = ROOT / "runs/C_rst_stats"
-OUT.mkdir(parents=True, exist_ok=True)
+OUT = ROOT / "runs/C_rst_stats"
+FIG = OUT / "rst_zscore.pdf"
 
-SPLITS = ["train", "val", "test"]
-LABELS = [
-    "Attribution", "Background", "Cause", "Comparison", "Condition",
-    "Contrast", "Elaboration", "Enablement", "Evaluation", "Explanation",
-    "Joint", "Manner-Means", "Same-Unit", "Summary", "Temporal",
-    "Textual-Organization", "Topic-Change", "Topic-Comment",
-]
-CLASSES = ["human_written", "human_ai_polished", "ai_generated", "ai_humanized"]
-CLASS_DISPLAY = ["Human-Written", "LLM-Polished", "LLM-Generated", "Humanized"]
+# 18 quan hệ thô của IsaNLP (Appendix A.3 của paper); chuẩn hoá chữ hoa/thường.
+RELATIONS = ["Attribution", "Background", "Cause", "Comparison", "Condition", "Contrast",
+             "Elaboration", "Enablement", "Evaluation", "Explanation", "Joint", "Manner-Means",
+             "Same-unit", "Summary", "Temporal", "Textual-organization", "Topic-Change", "Topic-Comment"]
+REL_IDX = {r.lower(): i for i, r in enumerate(RELATIONS)}
+CLASSES = [("human_written", "Human-Written"), ("human_ai_polished", "LLM-Polished"),
+           ("ai_generated", "LLM-Generated"), ("ai_humanized", "Humanized")]
 
-def load_all():
-    records = []
-    for split in SPLITS:
-        path = DATA / f"{split}_graph.jsonl"
-        with open(path) as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    records.append(json.loads(line))
-    return records
+# Table 1 của paper: (tham chiếu, biến thể) -> (mean, std).
+PAPER_T1 = {("human_written", "human_ai_polished"): (0.92, 0.08),
+            ("human_written", "ai_generated"): (0.84, 0.12),
+            ("human_written", "ai_humanized"): (0.86, 0.12),
+            ("ai_generated", "human_written"): (0.84, 0.12),
+            ("ai_generated", "human_ai_polished"): (0.89, 0.09),
+            ("ai_generated", "ai_humanized"): (0.95, 0.07)}
 
-def extract_relation_counts(rst_tree):
-    counts = collections.Counter()
-    if not rst_tree:
-        return counts
-    for node in rst_tree:
-        rel = node.get("relation", node.get("rel", None))
-        if rel and rel.lower() not in ("leaf", "edu", "span", ""):
-            rel_coarse = rel.split("-")[0].strip()
-            rel_coarse = rel_coarse.title()
-            counts[rel_coarse] += 1
+
+def relation_counts(tree):
+    """Đếm quan hệ ở các nút trong (bỏ lá 'elementary') của cây RST nhị phân."""
+    counts = np.zeros(len(RELATIONS))
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if not node:
+            continue
+        rel = (node.get("relation") or "").lower()
+        if rel in REL_IDX:
+            counts[REL_IDX[rel]] += 1
+        stack += [node.get("left"), node.get("right")]
     return counts
 
-def main():
-    print("Loading all 16,000 documents...")
-    records = load_all()
-    print(f"  Loaded {len(records)} records.")
 
-    all_freqs = {cls: [] for cls in CLASSES}
-    group_rel_counts = collections.defaultdict(lambda: collections.Counter())
+def cosine(a, b):
+    na, nb = np.linalg.norm(a), np.linalg.norm(b)
+    return float(a @ b / (na * nb)) if na and nb else np.nan
 
-    for r in records:
-        label = r["label"]
-        rst = r.get("rst_structure", r.get("rst_tree", []))
-        counts = extract_relation_counts(rst)
-        total = sum(counts.values()) or 1
-        freq = {rel: counts.get(rel, 0) / total for rel in LABELS}
-        all_freqs[label].append(freq)
-        gid = r.get("group_id", r.get("id", ""))
-        group_rel_counts[(gid, label)].update(counts)
 
-    print("Computing Z-scores...")
-    all_docs = [freq for freqs in all_freqs.values() for freq in freqs]
-    global_mean = {rel: np.mean([d[rel] for d in all_docs]) for rel in LABELS}
-    global_std  = {rel: np.std([d[rel] for d in all_docs]) + 1e-9 for rel in LABELS}
+def load():
+    docs = []
+    for split in ["train", "val", "test"]:
+        for line in open(DATA / f"{split}_graph.jsonl"):
+            d = json.loads(line)
+            docs.append((d["group_id"], d["label"], relation_counts(d["rst_structure"])))
+    return docs
 
-    zscores = {}
-    for cls in CLASSES:
-        class_mean = {rel: np.mean([d[rel] for d in all_freqs[cls]]) for rel in LABELS}
-        zscores[cls] = {rel: (class_mean[rel] - global_mean[rel]) / global_std[rel]
-                        for rel in LABELS}
 
-    df_z = pd.DataFrame(zscores, index=LABELS)
-    df_z.index.name = "Relation"
-    df_z.to_csv(OUT / "zscores.csv")
-    print(f"  Wrote {OUT / 'zscores.csv'}")
+def zscores(docs):
+    labels = np.array([lab for _, lab, _ in docs])
+    counts = np.stack([c for _, _, c in docs])
+    rel_freq = counts / np.maximum(counts.sum(1, keepdims=True), 1)
+    mu, sigma = rel_freq.mean(0), rel_freq.std(0)
+    return {lab: (rel_freq[labels == lab].mean(0) - mu) / sigma for lab, _ in CLASSES}
 
-    print("\nTop rhetorical signals (Z-scores):")
-    print(f"  {'Relation':<25} {'Human':>8} {'Polished':>10} {'Generated':>11} {'Humanized':>10}")
-    for rel in sorted(LABELS, key=lambda r: abs(df_z["human_written"][r]), reverse=True)[:8]:
-        vals = [df_z[c][rel] for c in CLASSES]
-        print(f"  {rel:<25} " + "  ".join(f"{v:+.3f}".rjust(9) for v in vals))
 
-    print("\nComputing pairwise cosine similarities...")
-
-    def to_vec(counts_dict):
-        v = np.array([counts_dict.get(r, 0) for r in LABELS], dtype=float)
-        norm = np.linalg.norm(v)
-        return v / norm if norm > 0 else v
-
-    source_vecs = {}
-    variant_vecs = collections.defaultdict(dict)
-    for (gid, label), counts in group_rel_counts.items():
-        vec = to_vec(counts)
-        if label == "human_written":
-            source_vecs[gid] = vec
-        else:
-            variant_vecs[gid][label] = vec
-
-    pair_sims = collections.defaultdict(list)
-    for gid, src_vec in source_vecs.items():
-        for label, tgt_vec in variant_vecs[gid].items():
-            sim = float(np.dot(src_vec, tgt_vec))
-            pair_sims[("human_written", label)].append(sim)
-
-    llm_vecs = {gid: v for (gid, lbl), v in
-                [(k, group_rel_counts[k]) for k in group_rel_counts]
-                if lbl == "ai_generated"
-                for gid, lbl in [(k[0], k[1])]}
-
+def table1(docs):
+    groups = collections.defaultdict(lambda: collections.defaultdict(list))
+    for gid, lab, c in docs:
+        groups[gid][lab].append(c)
     rows = []
-    print("\n  Reference          Target             Pairs    Mean±Std")
-    for (ref, tgt), sims in sorted(pair_sims.items()):
-        mean, std = np.mean(sims), np.std(sims)
-        rows.append({"reference": ref, "target": tgt,
-                     "pairs": len(sims), "mean": mean, "std": std})
-        print(f"  {ref:<20} {tgt:<20} {len(sims):5d}    {mean:.2f}±{std:.2f}")
+    for (ref, tgt), (pm, ps) in PAPER_T1.items():
+        sims = [cosine(a, b) for g in groups.values() for a in g.get(ref, []) for b in g.get(tgt, [])]
+        sims = np.array([s for s in sims if not np.isnan(s)])
+        rows.append((ref, tgt, len(sims), sims.mean(), sims.std(), pm, ps))
+    return rows
 
-    df_t = pd.DataFrame(rows)
-    df_t.to_csv(OUT / "table1.csv", index=False)
-    print(f"\n  Wrote {OUT / 'table1.csv'}")
 
-    try:
-        import matplotlib.pyplot as plt
-        fig, ax = plt.subplots(figsize=(14, 5))
-        x = np.arange(len(LABELS))
-        width = 0.2
-        colors = ["#4472C4", "#ED7D31", "#70AD47", "#FF0000"]
-        for i, (cls, color) in enumerate(zip(CLASSES, colors)):
-            vals = [zscores[cls][r] for r in LABELS]
-            ax.bar(x + i*width, vals, width, label=CLASS_DISPLAY[i], color=color)
-        ax.set_xticks(x + width*1.5)
-        ax.set_xticklabels(LABELS, rotation=45, ha="right", fontsize=8)
-        ax.axhline(0, color="black", linewidth=0.5)
-        ax.set_ylabel("Z-score of relative frequency")
-        ax.legend(fontsize=8)
-        ax.set_title("RST Relation Z-scores by Class (Fig. 6.1)")
-        plt.tight_layout()
-        plot_path = OUT / "rst_zscore.pdf"
-        plt.savefig(plot_path)
-        print(f"\n  Wrote {plot_path}")
-    except Exception as e:
-        print(f"\n  (Plot skipped: {e})")
+def plot(z):
+    fig, ax = plt.subplots(figsize=(10, 3.6))
+    width = 0.2
+    x = np.arange(len(RELATIONS))
+    for i, (lab, name) in enumerate(CLASSES):
+        ax.bar(x + (i - 1.5) * width, z[lab], width, label=name)
+    ax.axhline(0, color="black", linewidth=0.6)
+    ax.set_xticks(x, RELATIONS, rotation=45, ha="right", fontsize=8)
+    ax.set_ylabel("Z-score of relative frequency")
+    ax.legend(ncol=4, fontsize=8, frameon=False, loc="upper left")
+    fig.tight_layout()
+    FIG.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(FIG)
 
-    print("\nRST analysis complete.")
+
+def main():
+    docs = load()
+    OUT.mkdir(parents=True, exist_ok=True)
+    z = zscores(docs)
+    with open(OUT / "zscores.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["relation"] + [lab for lab, _ in CLASSES])
+        for j, r in enumerate(RELATIONS):
+            w.writerow([r] + [f"{z[lab][j]:.3f}" for lab, _ in CLASSES])
+    rows = table1(docs)
+    with open(OUT / "table1.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["reference", "target", "n_pairs", "ours_mean", "ours_std", "paper_mean", "paper_std"])
+        for r in rows:
+            w.writerow([r[0], r[1], r[2], f"{r[3]:.3f}", f"{r[4]:.3f}", r[5], r[6]])
+    plot(z)
+
+    print(f"{len(docs)} documents")
+    print("\nZ-scores (selected relations):")
+    for r in ["Attribution", "Temporal", "Elaboration", "Cause"]:
+        j = RELATIONS.index(r)
+        print(f"  {r:12s} " + "  ".join(f"{name}={z[lab][j]:+.2f}" for lab, name in CLASSES))
+    print("\nTable 1 (cosine of relation-count vectors):")
+    for ref, tgt, n, m, s, pm, ps in rows:
+        print(f"  {ref:15s} -> {tgt:18s} n={n:6d}  ours {m:.2f}±{s:.2f}   paper {pm:.2f}±{ps:.2f}")
+    print(f"\nwrote {OUT}/zscores.csv, {OUT}/table1.csv, {FIG}")
+
 
 if __name__ == "__main__":
     main()
